@@ -1,0 +1,6 @@
+title=notion.title
+content=notion.content
+url=notion.url
+mimetype=notion.mimetype
+last_modified=notion.last_edited_time
+created=notion.created_time
