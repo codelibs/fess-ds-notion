@@ -270,11 +270,10 @@ public class BlockTextExtractorTest extends UnitDsTestCase {
     }
 
     /**
-     * The regression test for the block-fetch error narrowing: only {@code 404 object_not_found}
-     * and {@code 403 restricted_resource} are skip-and-continue. Anything else -- here a {@code
-     * 400 validation_error} -- must propagate and fail the whole page rather than silently index
-     * it with a missing subtree, since this class cannot tell whether that subtree's content
-     * would have been safe to omit.
+     * The regression test for the block-fetch error narrowing: an error which is not skippable --
+     * here a {@code 400 invalid_request} -- must propagate and fail the whole page rather than
+     * silently index it with a missing subtree, since this class cannot tell whether that
+     * subtree's content would have been safe to omit.
      */
     @Test
     public void test_otherNonFatalErrorOnSubtree_propagatesInsteadOfSkipping() {
@@ -283,11 +282,11 @@ public class BlockTextExtractorTest extends UnitDsTestCase {
                   {"id":"BAD","type":"toggle","has_children":true,"toggle":{"rich_text":[]}}
                 ]}
                 """));
-        server.enqueue("/v1/blocks/BAD/children", NotionApiMockServer.error(400, "validation_error"));
+        server.enqueue("/v1/blocks/BAD/children", NotionApiMockServer.error(400, "invalid_request"));
 
         try {
             BlockTextExtractor.extract(client, "PAGE1");
-            fail("a 400 validation_error must propagate, not be silently skipped");
+            fail("a 400 invalid_request must propagate, not be silently skipped");
         } catch (final NotionApiException e) {
             assertFalse("a 400 is not fatal either -- it is a per-page failure, not a crawl-aborting one", e.isFatal());
             assertEquals(400, e.getStatus());

@@ -48,7 +48,7 @@ token=ntn_************************************
 | `include_pattern` | *(empty)* | Regular expression a document's `notion.url` must match to be indexed. Applies per document, not per page subtree -- see below. |
 | `exclude_pattern` | *(empty)* | Regular expression a document's `notion.url` must not match. Applies per document, not per page subtree -- see below. |
 | `request_interval` | `350` | Milliseconds to sleep before each Notion API request, to stay under Notion's rate limit (about 3 requests/second on non-Business plans). |
-| `max_retry_count` | `5` | Maximum number of retries for a request that receives a `429` (rate limited), `5xx`, or `529` response, or a transport-level failure (a connection timeout, a reset, or any other I/O error before a response was received at all). Exhausting the retries fails that one page/database/attachment -- it does not abort the crawl; see **Error handling** below. |
+| `max_retry_count` | `5` | Maximum number of retries for a request that receives a `429` (rate limited), `5xx`, or `529` response, or a transport-level failure (a connection timeout, a reset, or any other I/O error before a response was received at all). Exhausting the retries fails that one page/database/attachment -- the crawl goes on, and fails at its end; see **Error handling** below. |
 | `connection_timeout` | `10000` | Connection timeout, in milliseconds, for each Notion API request. Must be positive; a zero or negative value falls back to the default. |
 | `read_timeout` | `30000` | Read timeout, in milliseconds, for each Notion API request. Must be positive; a zero or negative value falls back to the default. |
 | `ignore_error` | `true` | `true` or `false`. When `true`, an *extraction* failure on an attachment this data store did successfully download indexes that attachment with empty content instead of failing the document. Does not cover a download failure (a non-200 response, or any I/O error) -- that always fails the document, regardless of this setting; see **Error handling**. |
@@ -87,29 +87,26 @@ are not used, and there is no incremental crawl. Requests go straight to
 
 ### Error handling
 
-- **A crawl aborts only on HTTP `401` (the token cannot authenticate) or a `429` whose body names
-  `public_api_request_blocked`** (Notion's rate limiter blocking this integration outright). Both
-  mean every further request this crawl makes would fail the same way, so continuing cannot help.
-- **Aborting is not free.** Fess's `DataIndexHelper` deletes every document of this crawl's data
-  config that was not re-indexed in the current session whenever the crawl throws -- not merely
-  "an incomplete index," but the removal of previously-indexed content that simply was not reached
-  again before the failure. A revoked token partway through a large crawl therefore does not just
-  stop indexing; it deletes everything not already re-crawled in that same run. Rotate a token
-  between crawls with care, and treat a crawl abort in the log as significant.
-- **Everything else is a per-document failure, not an abort.** A `404`/`object_not_found` or
-  `403`/`restricted_resource` on one page, database, comment thread, or nested block is logged and
-  skipped, the crawl continuing with the rest of the queue. So is exhausting `max_retry_count` on a
-  `429`/`5xx`/`529` status or a transport-level failure -- this data store cannot tell a transient
-  outage from a permanent one, so it does not guess by aborting the whole crawl over it. Any other
-  error fetching a page's own blocks (for example a `400`) still fails that whole page, rather than
-  indexing it with silently missing content.
-- Every per-document failure is recorded under **Crawler > Failure URL**, identified by the page or
-  data source id, or by `<page url>#<block id>` for an attachment. A Notion-hosted attachment's signed download URL is never used
-  for this, and never appears in a log line either -- only the document identity above does.
-- One case beyond `401`/blocked-`429` also aborts: `POST /v1/search` failing while neither
-  `root_page_ids` nor `database_ids` is configured. With no configured roots, a broken search
-  leaves nothing to crawl from at all, unlike one configured `database_ids` entry failing (which
-  is instead recorded and skipped, like any other database resolution failure).
+- **A crawl aborts at once on HTTP `401` (the token cannot authenticate), on a `429` whose body
+  names `public_api_request_blocked`** (Notion's rate limiter blocking this integration outright),
+  and when `POST /v1/search` fails while neither `root_page_ids` nor `database_ids` is configured.
+- **Any other failure to read data lets the crawl go on, and fails it at its end.** This covers a
+  `408`, `409`, a `429`/`5xx`/`529` or a transport-level failure which remains after
+  `max_retry_count`, an unexpected `400`, a response which cannot be parsed, any error on the second
+  or a later page of a listing, any error on a configured root (a `root_page_ids` page or a
+  `database_ids` database and its data sources), and an attachment download which fails with
+  anything but `403` or `404`. `ignore_error` does not change this.
+- **An item the integration cannot read is skipped, and does not fail the crawl:** a `403`, `404`
+  or `423` on one page, database, comment thread, nested block or attachment below the roots, and a
+  `validation_error` (`400`) on the first page of a block's children or on a database itself, such as
+  a block type which the API does not support or a linked database. Fess treats the documents which
+  an earlier crawl made for it like those of removed content.
+- A failed crawl does not delete the documents it did not read; this needs Fess 15.11. Documents
+  with an expiry date still expire on that date.
+- Failures are recorded under **Crawler > Failure URL**, identified by the page, data source or
+  database id, or by `<page url>#<block id>` for an attachment. A Notion-hosted attachment's signed
+  download URL is never used for this, and never appears in a log line either -- only the document
+  identity above does.
 
 ### Scripts
 

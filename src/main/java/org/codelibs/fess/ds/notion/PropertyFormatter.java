@@ -18,6 +18,7 @@ package org.codelibs.fess.ds.notion;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -78,6 +79,21 @@ public final class PropertyFormatter {
      *         formats to an empty string
      */
     public static Map<String, String> format(final NotionClient client, final String pageId, final JsonNode properties) {
+        return format(client, pageId, properties, e -> {});
+    }
+
+    /**
+     * Formats every non-title property of a page like {@link #format(NotionClient, String, JsonNode)},
+     * and reports each non-fatal failure to fetch the full value of a property.
+     *
+     * @param client the Notion client
+     * @param pageId the page id
+     * @param properties the page's {@code properties} object
+     * @param onFailure called with each failure
+     * @return property name to formatted text
+     */
+    static Map<String, String> format(final NotionClient client, final String pageId, final JsonNode properties,
+            final Consumer<NotionApiException> onFailure) {
         final Map<String, String> result = new LinkedHashMap<>();
         for (final Map.Entry<String, JsonNode> entry : properties.properties()) {
             final String name = entry.getKey();
@@ -86,7 +102,7 @@ public final class PropertyFormatter {
             if ("title".equals(type)) {
                 continue;
             }
-            final String text = formatValue(client, pageId, value, type);
+            final String text = formatValue(client, pageId, value, type, onFailure);
             if (StringUtil.isNotBlank(text)) {
                 result.put(name, text);
             }
@@ -113,7 +129,8 @@ public final class PropertyFormatter {
         return userRef.path("id").asText("");
     }
 
-    private static String formatValue(final NotionClient client, final String pageId, final JsonNode value, final String type) {
+    private static String formatValue(final NotionClient client, final String pageId, final JsonNode value, final String type,
+            final Consumer<NotionApiException> onFailure) {
         switch (type) {
         case "rich_text":
             return plainText(value.path("rich_text"));
@@ -138,9 +155,9 @@ public final class PropertyFormatter {
         case "files":
             return joinFileNames(value.path("files"));
         case "people":
-            return formatPeople(client, pageId, value);
+            return formatPaginatedRefList(client, pageId, value, "people", onFailure);
         case "relation":
-            return formatRelation(client, pageId, value);
+            return formatPaginatedRefList(client, pageId, value, "relation", onFailure);
         case "rollup":
             return formatRollup(value.path("rollup"));
         case "formula":
@@ -162,14 +179,6 @@ public final class PropertyFormatter {
         }
     }
 
-    private static String formatPeople(final NotionClient client, final String pageId, final JsonNode value) {
-        return formatPaginatedRefList(client, pageId, value, "people");
-    }
-
-    private static String formatRelation(final NotionClient client, final String pageId, final JsonNode value) {
-        return formatPaginatedRefList(client, pageId, value, "relation");
-    }
-
     /**
      * Formats a {@code people}/{@code relation} property value, completing it via {@link
      * NotionClient#getPropertyItems} first when it looks truncated.
@@ -188,7 +197,8 @@ public final class PropertyFormatter {
      * over one property being incomplete. A fatal failure still propagates.
      * </p>
      */
-    private static String formatPaginatedRefList(final NotionClient client, final String pageId, final JsonNode value, final String type) {
+    private static String formatPaginatedRefList(final NotionClient client, final String pageId, final JsonNode value, final String type,
+            final Consumer<NotionApiException> onFailure) {
         final JsonNode embedded = value.path(type);
         if (needsPropertyItemsFetch(value, embedded)) {
             final String propertyId = value.path("id").asText("");
@@ -201,6 +211,7 @@ public final class PropertyFormatter {
                 }
                 logger.warn("Failed to fetch the full value of Notion '{}' property (id={}) on page {}: {}; "
                         + "falling back to the embedded (possibly truncated) value.", type, propertyId, pageId, e.getMessage());
+                onFailure.accept(e);
             }
         }
         return join(embedded, node -> describeRef(node, type));

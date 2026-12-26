@@ -456,11 +456,281 @@ public class NotionDataStoreTest extends UnitDsTestCase {
         paramMap.put("root_page_ids", "PAGE1,PAGE2");
 
         final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
-        dataStore.storeData(new DataConfig(), callback, paramMap, defaultScriptMap(), new HashMap<>());
+        assertCrawlIncomplete(callback, paramMap);
 
-        assertEquals(1, callback.size());
+        assertEquals("the other root is still indexed", 1, callback.size());
         assertEquals("Page 2", callback.getDataMaps().get(0).get("title"));
         assertEquals(1, recordedFailures.size());
+    }
+
+    private static String pageJson(final String id) {
+        return """
+                {"object":"page","id":"%s","url":"https://notion.so/%s","in_trash":false,
+                 "properties":{"title":{"id":"title","type":"title","title":[{"plain_text":"%s"}]}}}
+                """.formatted(id, id, id);
+    }
+
+    private static String listJson(final String results, final boolean hasMore) {
+        return "{\"object\":\"list\",\"results\":[" + results + "],\"has_more\":" + hasMore + ",\"next_cursor\":"
+                + (hasMore ? "\"next\"" : "null") + "}";
+    }
+
+    private static String childPage(final String id) {
+        return "{\"id\":\"" + id + "\",\"type\":\"child_page\",\"has_children\":false,\"child_page\":{}}";
+    }
+
+    /** A root page ROOT with one child page CHILD, without retries. */
+    private DataStoreParams rootWithChild(final String blocks) {
+        server.enqueue("/v1/pages/ROOT", NotionApiMockServer.json(pageJson("ROOT")));
+        server.enqueue("/v1/blocks/ROOT/children", NotionApiMockServer.json(listJson(blocks, false)));
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("root_page_ids", "ROOT");
+        paramMap.put("max_retry_count", "0");
+        return paramMap;
+    }
+
+    private void assertCrawlIncomplete(final TestIndexUpdateCallback callback, final DataStoreParams paramMap) {
+        try {
+            dataStore.storeData(new DataConfig(), callback, paramMap, defaultScriptMap(), new HashMap<>());
+            fail("a crawl which could not read some data must fail");
+        } catch (final DataStoreException e) {
+            assertTrue(e.getMessage(), e.getMessage().startsWith("Some data could not be read from Notion."));
+        }
+    }
+
+    private TestIndexUpdateCallback crawl(final DataStoreParams paramMap) {
+        final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
+        dataStore.storeData(new DataConfig(), callback, paramMap, defaultScriptMap(), new HashMap<>());
+        return callback;
+    }
+
+    @Test
+    public void test_unreadablePage_failsTheCrawl() {
+        for (final int status : new int[] { 400, 408, 409, 429, 500, 503 }) {
+            recordedFailures.clear();
+            final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+            server.enqueue("/v1/pages/CHILD", NotionApiMockServer.error(status, "validation_error"));
+
+            final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
+            assertCrawlIncomplete(callback, paramMap);
+
+            assertEquals("the rest is indexed: " + status, 1, callback.size());
+            assertEquals(1, recordedFailures.size());
+            assertEquals("CHILD", recordedFailures.get(0).url());
+        }
+    }
+
+    @Test
+    public void test_inaccessiblePage_isSkipped() {
+        for (final int status : new int[] { 403, 404, 423 }) {
+            recordedFailures.clear();
+            final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+            server.enqueue("/v1/pages/CHILD", NotionApiMockServer.error(status, "object_not_found"));
+
+            assertEquals(1, crawl(paramMap).size());
+            assertEquals(1, recordedFailures.size());
+        }
+    }
+
+    @Test
+    public void test_rootPage_blocksInaccessible_failsTheCrawl() {
+        server.enqueue("/v1/pages/ROOT", NotionApiMockServer.json(pageJson("ROOT")));
+        server.enqueue("/v1/blocks/ROOT/children", NotionApiMockServer.error(404, "object_not_found"));
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("root_page_ids", "ROOT");
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_laterPageOfBlocks_failsTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+        server.enqueue("/v1/pages/CHILD", NotionApiMockServer.json(pageJson("CHILD")));
+        server.enqueue("/v1/blocks/CHILD/children", NotionApiMockServer.json(listJson("", true)));
+        server.enqueue("/v1/blocks/CHILD/children", NotionApiMockServer.error(404, "object_not_found"));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_laterPageOfNestedBlocks_failsTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild("{\"id\":\"TOGGLE\",\"type\":\"toggle\",\"has_children\":true,\"toggle\":{}}");
+        server.enqueue("/v1/blocks/TOGGLE/children", NotionApiMockServer.json(listJson("", true)));
+        server.enqueue("/v1/blocks/TOGGLE/children", NotionApiMockServer.error(404, "object_not_found"));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_laterPageOfDataSource_failsTheCrawl() {
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"DB\",\"type\":\"child_database\",\"has_children\":false,\"child_database\":{}}");
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.json("{\"data_sources\":[{\"id\":\"DS\"}]}"));
+        server.enqueue("/v1/data_sources/DS/query", NotionApiMockServer.json(listJson("", true)));
+        server.enqueue("/v1/data_sources/DS/query", NotionApiMockServer.error(404, "object_not_found"));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_dataSourceOfConfiguredDatabase_failsTheCrawl() {
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.json("{\"data_sources\":[{\"id\":\"DS\"}]}"));
+        server.enqueue("/v1/data_sources/DS/query", NotionApiMockServer.error(404, "object_not_found"));
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("database_ids", "DB");
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_unsupportedBlockType_isSkipped() {
+        final DataStoreParams paramMap = rootWithChild("{\"id\":\"AI\",\"type\":\"unsupported\",\"has_children\":true,\"unsupported\":{}}");
+        server.enqueue("/v1/blocks/AI/children",
+                NotionApiMockServer.status(400, "{\"object\":\"error\",\"status\":400,\"code\":\"validation_error\","
+                        + "\"message\":\"Block type ai_block is not supported via the API for your bot type.\"}"));
+
+        assertEquals("the page is indexed without the block", 1, crawl(paramMap).size());
+    }
+
+    @Test
+    public void test_linkedDatabase_isSkipped() {
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"DB\",\"type\":\"child_database\",\"has_children\":false,\"child_database\":{}}");
+        server.enqueue("/v1/databases/DB",
+                NotionApiMockServer.status(400, "{\"object\":\"error\",\"status\":400,\"code\":\"validation_error\","
+                        + "\"message\":\"Database with ID DB does not contain any data sources accessible by this API bot.\"}"));
+
+        assertEquals(1, crawl(paramMap).size());
+        assertEquals(1, recordedFailures.size());
+    }
+
+    @Test
+    public void test_unreadableChildDatabase_failsTheCrawl() {
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"DB\",\"type\":\"child_database\",\"has_children\":false,\"child_database\":{}}");
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.error(500, "internal_server_error"));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_unreadableComments_failTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild("");
+        server.enqueue("/v1/comments", NotionApiMockServer.error(500, "internal_server_error"));
+
+        final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
+        assertCrawlIncomplete(callback, paramMap);
+
+        assertEquals("the page is still indexed", 1, callback.size());
+        assertEquals(1, recordedFailures.size());
+    }
+
+    @Test
+    public void test_missingCommentCapability_doesNotFailTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild("");
+        server.enqueue("/v1/comments", NotionApiMockServer.error(403, "restricted_resource"));
+
+        assertEquals(1, crawl(paramMap).size());
+    }
+
+    @Test
+    public void test_unreadableProperty_failsTheCrawl() {
+        server.enqueue("/v1/pages/ROOT", NotionApiMockServer.json("""
+                {"object":"page","id":"ROOT","url":"https://notion.so/ROOT","in_trash":false,
+                 "properties":{"Rel":{"id":"rel","type":"relation","has_more":true,"relation":[{"id":"A"}]}}}
+                """));
+        server.enqueue("/v1/pages/ROOT/properties/rel", NotionApiMockServer.error(500, "internal_server_error"));
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("root_page_ids", "ROOT");
+        paramMap.put("max_retry_count", "0");
+
+        final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
+        assertCrawlIncomplete(callback, paramMap);
+
+        assertEquals(1, callback.size());
+        assertEquals(1, recordedFailures.size());
+        assertEquals("ROOT", recordedFailures.get(0).url());
+    }
+
+    @Test
+    public void test_attachmentServerError_failsTheCrawlEvenWithIgnoreError() throws Exception {
+        registerRealExtraction();
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"FILE\",\"type\":\"file\",\"has_children\":false,\"file\":{\"type\":\"file\",\"name\":\"a.txt\","
+                        + "\"file\":{\"url\":\"" + server.getEndpoint() + "broken-file\"}}}");
+        paramMap.put("ignore_error", "true");
+        server.enqueue("/v1/broken-file", NotionApiMockServer.error(500, "internal_server_error"));
+
+        final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
+        assertCrawlIncomplete(callback, paramMap);
+
+        assertEquals(1, callback.size());
+        assertEquals(1, recordedFailures.size());
+    }
+
+    @Test
+    public void test_unreadableResponse_failsTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+        server.enqueue("/v1/pages/CHILD", NotionApiMockServer.json("<html>"));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    private static String invalid() {
+        return "{\"object\":\"error\",\"status\":400,\"code\":\"validation_error\",\"message\":\"Some other wording.\"}";
+    }
+
+    @Test
+    public void test_rejectedBlockId_belowTheRoots_isSkipped() {
+        final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+        server.enqueue("/v1/pages/CHILD", NotionApiMockServer.json(pageJson("CHILD")));
+        server.enqueue("/v1/blocks/CHILD/children", NotionApiMockServer.status(400, invalid()));
+
+        assertEquals(1, crawl(paramMap).size());
+        assertEquals(1, recordedFailures.size());
+    }
+
+    @Test
+    public void test_rejectedDatabaseId_belowTheRoots_isSkipped() {
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"DB\",\"type\":\"child_database\",\"has_children\":false,\"child_database\":{}}");
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.status(400, invalid()));
+
+        assertEquals(1, crawl(paramMap).size());
+        assertEquals(1, recordedFailures.size());
+    }
+
+    @Test
+    public void test_rejectedRootIds_failTheCrawl() {
+        server.enqueue("/v1/pages/ROOT", NotionApiMockServer.json(pageJson("ROOT")));
+        server.enqueue("/v1/blocks/ROOT/children", NotionApiMockServer.status(400, invalid()));
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.status(400, invalid()));
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("root_page_ids", "ROOT");
+        paramMap.put("database_ids", "DB");
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+        assertEquals(2, recordedFailures.size());
+    }
+
+    @Test
+    public void test_rejectedDataSourceQuery_failsTheCrawl() {
+        final DataStoreParams paramMap =
+                rootWithChild("{\"id\":\"DB\",\"type\":\"child_database\",\"has_children\":false,\"child_database\":{}}");
+        server.enqueue("/v1/databases/DB", NotionApiMockServer.json("{\"data_sources\":[{\"id\":\"DS\"}]}"));
+        server.enqueue("/v1/data_sources/DS/query", NotionApiMockServer.status(400, invalid()));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+    }
+
+    @Test
+    public void test_rejectedLaterPageOfBlocks_failsTheCrawl() {
+        final DataStoreParams paramMap = rootWithChild(childPage("CHILD"));
+        server.enqueue("/v1/pages/CHILD", NotionApiMockServer.json(pageJson("CHILD")));
+        server.enqueue("/v1/blocks/CHILD/children", NotionApiMockServer.json(listJson("", true)));
+        server.enqueue("/v1/blocks/CHILD/children", NotionApiMockServer.status(400, invalid()));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
     }
 
     @Test
@@ -665,7 +935,7 @@ public class NotionDataStoreTest extends UnitDsTestCase {
         paramMap.put("database_ids", "DB1");
 
         final TestIndexUpdateCallback callback = new TestIndexUpdateCallback();
-        dataStore.storeData(new DataConfig(), callback, paramMap, defaultScriptMap(), new HashMap<>());
+        assertCrawlIncomplete(callback, paramMap);
 
         assertEquals(0, callback.size());
         assertEquals(1, recordedFailures.size());

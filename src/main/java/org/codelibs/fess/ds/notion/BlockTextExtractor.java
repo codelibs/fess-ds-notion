@@ -140,14 +140,11 @@ public class BlockTextExtractor {
      * @param client the Notion client, for fetching each level of children
      * @param blockId the root block (typically a page) whose children are walked
      * @return the assembled text and collected references
-     * @throws NotionApiException if fetching one block's children fails other than with a {@code
-     *             404 object_not_found} or {@code 403 restricted_resource} -- including a fatal
-     *             error ({@link NotionApiException#isFatal()}), and including a retryable status
-     *             or transport error whose retries were exhausted. Only those two specific,
-     *             expected-to-happen cases are logged and skipped, leaving the rest of the tree
-     *             intact; anything else means this page's own text cannot be trusted to be
-     *             complete, so the whole page is left to fail rather than be indexed silently
-     *             missing content.
+     * @throws NotionApiException if fetching one block's children fails with an error which is
+     *             not {@linkplain NotionApiException#isSkippable() skippable}. A skippable one is
+     *             logged and leaves the rest of the tree intact; anything else means this page's
+     *             own text cannot be trusted to be complete, so the whole page is left to fail
+     *             rather than be indexed silently missing content.
      */
     public static Result extract(final NotionClient client, final String blockId) {
         final BlockTextExtractor extractor = new BlockTextExtractor(client);
@@ -183,30 +180,12 @@ public class BlockTextExtractor {
             try {
                 walkChildren(blockId);
             } catch (final NotionApiException e) {
-                if (!isSkippableBlockFetchError(e)) {
+                if (!e.isSkippable()) {
                     throw e;
                 }
                 logger.warn("Skipping the children of Notion block {} ({}): {}", blockId, type, e.getMessage());
             }
         }
-    }
-
-    /**
-     * Returns whether a failure fetching one block's children is safe to skip -- warning and
-     * moving on to the block's siblings -- rather than propagate and fail the whole page. Only a
-     * {@code 404 object_not_found} (the block was deleted) or a {@code 403 restricted_resource}
-     * (the integration lost access to it) qualifies: both are expected, benign reasons one
-     * specific block might be unreachable while the rest of the page is fine. Anything else --
-     * including a fatal error, and including a retryable status or transport error whose retries
-     * were exhausted -- means this page's content cannot be trusted to be complete, so it must
-     * propagate instead of being silently indexed with a gap.
-     */
-    private static boolean isSkippableBlockFetchError(final NotionApiException e) {
-        if (e.isFatal()) {
-            return false;
-        }
-        return (e.getStatus() == 404 && "object_not_found".equals(e.getCode()))
-                || (e.getStatus() == 403 && "restricted_resource".equals(e.getCode()));
     }
 
     private void appendBlockText(final JsonNode block, final String type) {
