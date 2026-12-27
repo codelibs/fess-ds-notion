@@ -29,24 +29,11 @@ package org.codelibs.fess.ds.notion;
  * "public_api_request_blocked"}. Both mean every further call this crawl makes would fail the
  * same way, so continuing is useless. This is meant to propagate out of {@code
  * NotionDataStore#storeData} uncaught -- it does not extend {@code CrawlingAccessException} --
- * aborting the whole crawl.
- * <p>
- * <b>Aborting is not free.</b> {@code DataIndexHelper.process()} (in {@code repos/fess}) runs
- * {@code commit()} and {@code deleteOldDocs()} in a {@code finally} block even when {@code
- * store()} throws, so an aborted crawl deletes every document of this data config that was not
- * re-indexed in this session -- active data loss for anything not yet re-crawled, not merely "no
- * partial index." {@code isFatal()} must therefore stay reserved for the two cases above, where
- * continuing genuinely cannot produce a better outcome; everything else -- including a retryable
- * status (429/5xx/529) or a transport-level failure whose retries were exhausted, which is just
- * as likely to be a transient outage as a permanent one -- must not set it.</li>
- * <li><b>Not fatal</b> ({@code false}): everything else, including retry exhaustion. Most
- * commonly a {@code 404 object_not_found} or {@code 403 restricted_resource} on one page,
- * database or comment thread. {@code NotionDataStore} catches this case, warns, records it via
- * {@code FailureUrlService}, and continues with the rest of the crawl. The one exception is a
- * failure of {@code POST /v1/search} while seeding crawl roots (see {@code
- * NotionDataStore#seedRoots}): with neither {@code root_page_ids} nor {@code database_ids}
- * configured, a broken search means no root can be discovered at all, so that failure is left to
- * propagate regardless of this flag.</li>
+ * aborting the whole crawl.</li>
+ * <li><b>Not fatal</b> ({@code false}): everything else, including retry exhaustion.
+ * {@code NotionDataStore} catches this case, warns, records it via {@code FailureUrlService}, and
+ * continues with the rest of the crawl. Unless the error is {@linkplain #isSkippable() skippable},
+ * the crawl still fails at its end.</li>
  * </ul>
  */
 public class NotionApiException extends NotionDataStoreException {
@@ -61,6 +48,12 @@ public class NotionApiException extends NotionDataStoreException {
 
     /** Whether this error should abort the whole crawl. */
     private final boolean fatal;
+
+    /** Whether the request was for a second or later page of a listing. */
+    private boolean partial;
+
+    /** Whether Notion rejected the id of a request which carries nothing else. */
+    private boolean rejectedId;
 
     /**
      * Creates a new exception for a Notion API error.
@@ -104,6 +97,39 @@ public class NotionApiException extends NotionDataStoreException {
      */
     public boolean isFatal() {
         return fatal;
+    }
+
+    /**
+     * Returns whether this error only says that the integration cannot read one item: no access
+     * ({@code 403}), deleted or not shared ({@code 404}), locked ({@code 423}), or a
+     * {@code validation_error} for the id of a block or database, such as a block type the API does
+     * not support or a linked database. A crawl which skips such an item is still complete; any
+     * other error, and any error after the first page of a listing, leaves data unread.
+     *
+     * @return true if the item can be skipped without failing the crawl
+     */
+    public boolean isSkippable() {
+        if (fatal || partial) {
+            return false;
+        }
+        if (status == 403 || status == 404 || status == 423) {
+            return true;
+        }
+        return rejectedId;
+    }
+
+    /**
+     * Marks this error as raised after the first page of a listing.
+     */
+    void markPartial() {
+        partial = true;
+    }
+
+    /**
+     * Marks this error as the rejection of an id.
+     */
+    void markRejectedId() {
+        rejectedId = true;
     }
 
 }

@@ -196,10 +196,9 @@ public class NotionClientTest extends UnitDsTestCase {
             client.getPage("P1");
             fail("exhausting every retry on a 503 must still throw");
         } catch (final NotionApiException e) {
-            // Not fatal: NotionClient cannot tell a transient outage from a permanent one, and
-            // aborting the crawl on that guess would delete every not-yet-recrawled document of
-            // this config (see NotionApiException's javadoc). Recorded as a per-item failure by
-            // NotionDataStore instead; see NotionDataStoreTest for that end-to-end behavior.
+            // Not fatal: NotionClient cannot tell a transient outage from a permanent one, so the
+            // crawl goes on. NotionDataStore records the failure and fails the crawl at its end;
+            // see NotionDataStoreTest for that end-to-end behavior.
             assertFalse("exhausting retries on a 5xx must not be fatal", e.isFatal());
             assertEquals(503, e.getStatus());
         }

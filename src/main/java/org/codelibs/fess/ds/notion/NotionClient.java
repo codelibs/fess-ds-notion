@@ -23,7 +23,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -204,7 +206,7 @@ public class NotionClient implements Closeable {
      * @return the database object
      */
     public JsonNode getDatabase(final String databaseId) {
-        return get("databases/" + databaseId, Map.of());
+        return getById("databases/" + databaseId, Map.of());
     }
 
     /**
@@ -215,7 +217,7 @@ public class NotionClient implements Closeable {
      * @param consumer called once per child block, in order
      */
     public void listBlockChildren(final String blockId, final Consumer<JsonNode> consumer) {
-        paginateGet("blocks/" + blockId + "/children", Map.of(), consumer);
+        paginate("blocks/" + blockId + "/children", Map.of(), this::getById, consumer);
     }
 
     /**
@@ -242,7 +244,7 @@ public class NotionClient implements Closeable {
             if (cursor != null) {
                 body.put("start_cursor", cursor);
             }
-            final JsonNode page = post("data_sources/" + dataSourceId + "/query", body);
+            final JsonNode page = fetchPage(cursor, () -> post("data_sources/" + dataSourceId + "/query", body));
             for (final JsonNode row : page.path("results")) {
                 consumer.accept(row);
                 total++;
@@ -278,7 +280,7 @@ public class NotionClient implements Closeable {
             if (cursor != null) {
                 body.put("start_cursor", cursor);
             }
-            final JsonNode page = post("search", body);
+            final JsonNode page = fetchPage(cursor, () -> post("search", body));
             page.path("results").forEach(consumer);
             if (!warned && "incomplete".equals(page.path("request_status").path("type").asText(null))) {
                 logger.warn("Notion /v1/search reported an incomplete result while discovering '{}' roots; "
@@ -470,6 +472,11 @@ public class NotionClient implements Closeable {
     }
 
     private void paginateGet(final String path, final Map<String, String> baseQuery, final Consumer<JsonNode> consumer) {
+        paginate(path, baseQuery, this::get, consumer);
+    }
+
+    private void paginate(final String path, final Map<String, String> baseQuery,
+            final BiFunction<String, Map<String, String>, JsonNode> request, final Consumer<JsonNode> consumer) {
         String cursor = null;
         do {
             final Map<String, String> query = new LinkedHashMap<>(baseQuery);
@@ -477,10 +484,22 @@ public class NotionClient implements Closeable {
             if (cursor != null) {
                 query.put("start_cursor", cursor);
             }
-            final JsonNode page = get(path, query);
+            final JsonNode page = fetchPage(cursor, () -> request.apply(path, query));
             page.path("results").forEach(consumer);
             cursor = nextCursor(page);
         } while (cursor != null);
+    }
+
+    /** Fetches one page of a listing, marking an error on a later page as {@link NotionApiException#markPartial() partial}. */
+    private JsonNode fetchPage(final String cursor, final Supplier<JsonNode> request) {
+        try {
+            return request.get();
+        } catch (final NotionApiException e) {
+            if (cursor != null) {
+                e.markPartial();
+            }
+            throw e;
+        }
     }
 
     private String nextCursor(final JsonNode page) {
@@ -489,6 +508,18 @@ public class NotionClient implements Closeable {
         }
         final JsonNode nextCursorNode = page.path("next_cursor");
         return nextCursorNode.isTextual() ? nextCursorNode.asText() : null;
+    }
+
+    /** A GET which carries nothing but an id, so a {@code validation_error} is about that id. */
+    private JsonNode getById(final String path, final Map<String, String> query) {
+        try {
+            return get(path, query);
+        } catch (final NotionApiException e) {
+            if (e.getStatus() == 400 && "validation_error".equals(e.getCode())) {
+                e.markRejectedId();
+            }
+            throw e;
+        }
     }
 
     private JsonNode get(final String path, final Map<String, String> query) {
@@ -576,9 +607,8 @@ public class NotionClient implements Closeable {
                             maxRetryCount == 1 ? "retry" : "retries", path, status);
                     // A persistently failing status (429/5xx/529) after every retry could be a
                     // transient outage as easily as a permanent one -- this class cannot tell the
-                    // difference -- so it is not fatal. Aborting the crawl on that guess would
-                    // delete every not-yet-recrawled document of this config (see
-                    // NotionApiException's javadoc); recorded as a per-item failure instead.
+                    // difference -- so it is not fatal: the rest of the crawl goes on, and fails at
+                    // its end because this data was not read.
                     throw new NotionApiException(path, status, code, message, false);
                 }
                 throw new NotionApiException(path, status, code, message, false);

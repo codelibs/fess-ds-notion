@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.LogManager;
@@ -43,6 +44,7 @@ import org.codelibs.fess.ds.callback.IndexUpdateCallback;
 import org.codelibs.fess.ds.notion.BlockTextExtractor.AttachmentRef;
 import org.codelibs.fess.entity.DataStoreParams;
 import org.codelibs.fess.exception.DataStoreCrawlingException;
+import org.codelibs.fess.exception.DataStoreException;
 import org.codelibs.fess.helper.CrawlerStatsHelper;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsAction;
 import org.codelibs.fess.helper.CrawlerStatsHelper.StatsKeyObject;
@@ -71,21 +73,18 @@ import com.fasterxml.jackson.databind.JsonNode;
  *
  * <h2>Error handling</h2>
  * <p>
- * {@link NotionApiException#isFatal()} distinguishes two situations {@link NotionClient} cannot
- * tell apart on its own: an error that dooms the whole crawl (the token cannot authenticate, or
- * Notion's rate limiter is outright blocking this integration) versus one scoped to a single page,
- * data source, comment thread, or attachment. A fatal exception propagates out of
- * {@link #storeData} uncaught -- it does not extend {@code CrawlingAccessException} -- aborting the
- * crawl. See {@link NotionApiException}'s javadoc for why that set is kept deliberately small:
- * {@code DataIndexHelper.process()} deletes every document of this data config not re-indexed in
- * this session when {@code store()} throws, so aborting is reserved for cases where continuing
- * genuinely cannot help, not used as a general "something went wrong" response. A non-fatal
- * {@code NotionApiException}, and any {@code CrawlingAccessException} raised while building or
- * storing one document, is instead warned, recorded via {@link FailureUrlService}, and the crawl
- * continues with the next item. The one exception is {@code POST /v1/search} failing while
- * {@link #seedRoots seeding crawl roots}: with neither {@code root_page_ids} nor {@code
- * database_ids} configured, that failure is left to propagate regardless of {@code isFatal()},
- * since no root can be discovered at all without it.
+ * {@link NotionApiException#isFatal()} marks an error that dooms the whole crawl (the token cannot
+ * authenticate, or Notion's rate limiter is outright blocking this integration). A fatal exception
+ * propagates out of {@link #storeData} uncaught -- it does not extend {@code
+ * CrawlingAccessException} -- aborting the crawl. So does a failure of {@code POST /v1/search}
+ * while {@link #seedRoots seeding crawl roots}, since no root can be discovered without it.
+ * </p>
+ * <p>
+ * Any other failure is warned, recorded via {@link FailureUrlService}, and the crawl continues
+ * with the next item. If the failure left data unread -- it is not {@linkplain
+ * NotionApiException#isSkippable() skippable}, or it concerns a configured root -- {@link
+ * #storeData} throws a {@link DataStoreException} at the end of the crawl, so that Fess does not
+ * take the documents it did not read for removed ones.
  * </p>
  */
 public class NotionDataStore extends AbstractDataStore {
@@ -210,10 +209,18 @@ public class NotionDataStore extends AbstractDataStore {
         // data store never uses more than one thread (see the class javadoc).
         final boolean[] commentsEnabled = { isIncludeComments(paramMap) };
         final boolean[] commentsCapabilityWarned = { false };
+        // set when data was not read; its failure URL is already recorded
+        final AtomicBoolean incomplete = new AtomicBoolean();
+        final Set<String> rootIds = new HashSet<>();
 
         boolean running = true;
         try (final NotionClient client = new NotionClient(paramMap)) {
-            seedRoots(dataConfig, client, paramMap, queue, visitedPages, visitedDataSources);
+            seedRoots(dataConfig, client, paramMap, queue, visitedPages, visitedDataSources, incomplete);
+            if (StringUtil.isNotBlank(paramMap.getAsString(ROOT_PAGE_IDS_PARAM))
+                    || StringUtil.isNotBlank(paramMap.getAsString(DATABASE_IDS_PARAM))) {
+                // only the configured roots are queued at this point
+                queue.forEach(item -> rootIds.add(normalize(item.id())));
+            }
 
             // `alive` (AbstractDataStore) is the operator's admin-UI stop button; checking it here
             // is what makes stop() actually interrupt this crawl instead of running the whole
@@ -227,7 +234,7 @@ public class NotionDataStore extends AbstractDataStore {
                     if (item.type() == WorkItemType.PAGE) {
                         processPage(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, item, queue, visitedPages,
                                 visitedDataSources, urlFilter, commentsEnabled, commentsCapabilityWarned, includeFiles, maxFileSize,
-                                ignoreError, scriptType, statsKey);
+                                ignoreError, scriptType, statsKey, incomplete);
                     } else {
                         client.queryDataSource(item.id(), row -> enqueuePage(queue, visitedPages, textOrNull(row, "id"), row));
                     }
@@ -248,12 +255,24 @@ public class NotionDataStore extends AbstractDataStore {
                             e.getMessage());
                     ComponentUtil.getComponent(FailureUrlService.class).store(dataConfig, e.getClass().getCanonicalName(), item.id(), e);
                     crawlerStatsHelper.record(statsKey, StatsAction.ACCESS_EXCEPTION);
+                    if (!e.isSkippable() || rootIds.contains(normalize(item.id()))) {
+                        incomplete.set(true);
+                    }
                 } catch (final Exception e) {
+                    if (e instanceof NotionDataStoreException) {
+                        // e.g. a response which cannot be parsed
+                        incomplete.set(true);
+                    }
                     recordUnexpectedFailure(dataConfig, statsKey, item.id(), e, crawlerStatsHelper);
                 } finally {
                     crawlerStatsHelper.done(statsKey);
                 }
             }
+        }
+
+        // Fess keeps the documents of the previous crawls only when storeData does not return normally.
+        if (incomplete.get()) {
+            throw new DataStoreException("Some data could not be read from Notion. See the failure URLs of this data config.");
         }
     }
 
@@ -276,9 +295,11 @@ public class NotionDataStore extends AbstractDataStore {
      * @param queue the work queue to seed
      * @param visitedPages the visited-page-id set, so a root already seen is not queued twice
      * @param visitedDataSources the visited-data-source-id set, likewise
+     * @param incomplete set when a configured database cannot be read
      */
     protected void seedRoots(final DataConfig dataConfig, final NotionClient client, final DataStoreParams paramMap,
-            final Deque<WorkItem> queue, final Set<String> visitedPages, final Set<String> visitedDataSources) {
+            final Deque<WorkItem> queue, final Set<String> visitedPages, final Set<String> visitedDataSources,
+            final AtomicBoolean incomplete) {
         final List<String> rootPageIds = splitIds(paramMap.getAsString(ROOT_PAGE_IDS_PARAM));
         final List<String> databaseIds = splitIds(paramMap.getAsString(DATABASE_IDS_PARAM));
         if (rootPageIds.isEmpty() && databaseIds.isEmpty()) {
@@ -297,6 +318,7 @@ public class NotionDataStore extends AbstractDataStore {
                     throw e;
                 }
                 recordDatabaseFailure(dataConfig, databaseId, null, e);
+                incomplete.set(true);
             }
         }
     }
@@ -360,7 +382,7 @@ public class NotionDataStore extends AbstractDataStore {
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap, final NotionClient client, final WorkItem item,
             final Deque<WorkItem> queue, final Set<String> visitedPages, final Set<String> visitedDataSources, final UrlFilter urlFilter,
             final boolean[] commentsEnabled, final boolean[] commentsCapabilityWarned, final boolean includeFiles, final long maxFileSize,
-            final boolean ignoreError, final String scriptType, final StatsKeyObject statsKey) {
+            final boolean ignoreError, final String scriptType, final StatsKeyObject statsKey, final AtomicBoolean incomplete) {
         final CrawlerStatsHelper crawlerStatsHelper = ComponentUtil.getCrawlerStatsHelper();
         final JsonNode page = item.preloaded() != null ? item.preloaded() : client.getPage(item.id());
         if (page.path("in_trash").asBoolean(false)) {
@@ -384,6 +406,9 @@ public class NotionDataStore extends AbstractDataStore {
                     throw e;
                 }
                 recordDatabaseFailure(dataConfig, childDatabaseId, url, e);
+                if (!e.isSkippable()) {
+                    incomplete.set(true);
+                }
             }
         }
 
@@ -396,15 +421,20 @@ public class NotionDataStore extends AbstractDataStore {
             }
             crawlerStatsHelper.discard(statsKey);
             processAttachments(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, url, title, blocks, urlFilter,
-                    includeFiles, maxFileSize, ignoreError, scriptType);
+                    includeFiles, maxFileSize, ignoreError, scriptType, incomplete);
             return;
         }
         logger.info("Crawling URL: {}", url);
 
-        final Map<String, String> propertiesText = PropertyFormatter.format(client, pageId, properties);
+        final Map<String, String> propertiesText = PropertyFormatter.format(client, pageId, properties, e -> {
+            if (!e.isSkippable()) {
+                ComponentUtil.getComponent(FailureUrlService.class).store(dataConfig, e.getClass().getCanonicalName(), pageId, e);
+                incomplete.set(true);
+            }
+        });
 
         final String commentsText =
-                commentsEnabled[0] ? fetchComments(client, dataConfig, pageId, commentsEnabled, commentsCapabilityWarned)
+                commentsEnabled[0] ? fetchComments(client, dataConfig, pageId, commentsEnabled, commentsCapabilityWarned, incomplete)
                         : StringUtil.EMPTY;
 
         crawlerStatsHelper.record(statsKey, StatsAction.PREPARED);
@@ -437,29 +467,30 @@ public class NotionDataStore extends AbstractDataStore {
         callback.store(paramMap, dataMap);
 
         processAttachments(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, url, title, blocks, urlFilter, includeFiles,
-                maxFileSize, ignoreError, scriptType);
+                maxFileSize, ignoreError, scriptType, incomplete);
     }
 
     private void processAttachments(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap, final NotionClient client, final String pageUrl,
             final String pageTitle, final BlockTextExtractor.Result blocks, final UrlFilter urlFilter, final boolean includeFiles,
-            final long maxFileSize, final boolean ignoreError, final String scriptType) {
+            final long maxFileSize, final boolean ignoreError, final String scriptType, final AtomicBoolean incomplete) {
         if (!includeFiles) {
             return;
         }
         for (final AttachmentRef ref : blocks.getAttachments()) {
             processAttachment(dataConfig, callback, paramMap, scriptMap, defaultDataMap, client, pageUrl, pageTitle, ref, urlFilter,
-                    maxFileSize, ignoreError, scriptType);
+                    maxFileSize, ignoreError, scriptType, incomplete);
         }
     }
 
     /**
      * Fetches every comment on a page and joins their text. A {@code 403} (the integration lacks
      * the "Read comments" capability) disables comment crawling for the rest of this crawl, warning
-     * only once; any other non-fatal failure is warned and skipped for this page only.
+     * only once; any other non-fatal failure is warned and skipped for this page only, and fails
+     * the crawl at its end unless it is {@linkplain NotionApiException#isSkippable() skippable}.
      */
     private String fetchComments(final NotionClient client, final DataConfig dataConfig, final String pageId,
-            final boolean[] commentsEnabled, final boolean[] commentsCapabilityWarned) {
+            final boolean[] commentsEnabled, final boolean[] commentsCapabilityWarned, final AtomicBoolean incomplete) {
         final StringBuilder text = new StringBuilder();
         try {
             client.listComments(pageId, comment -> {
@@ -475,7 +506,7 @@ public class NotionDataStore extends AbstractDataStore {
             if (e.isFatal()) {
                 throw e;
             }
-            if (e.getStatus() == 403) {
+            if (e.getStatus() == 403 && e.isSkippable()) {
                 commentsEnabled[0] = false;
                 if (!commentsCapabilityWarned[0]) {
                     logger.warn("The Notion integration lacks the \"Read comments\" capability; disabling comment crawling "
@@ -485,6 +516,9 @@ public class NotionDataStore extends AbstractDataStore {
             } else {
                 logger.warn("Failed to get comments for Notion page {}: {}", pageId, e.getMessage());
                 ComponentUtil.getComponent(FailureUrlService.class).store(dataConfig, e.getClass().getCanonicalName(), pageId, e);
+                if (!e.isSkippable()) {
+                    incomplete.set(true);
+                }
             }
         }
         return text.toString();
@@ -516,11 +550,16 @@ public class NotionDataStore extends AbstractDataStore {
      * content instead of dropping it; with {@code false} it is recorded as a failure like a
      * download failure is.
      * </p>
+     *
+     * <p>
+     * A download which fails with anything but a {@code 403} or {@code 404} also fails the crawl
+     * at its end.
+     * </p>
      */
     private void processAttachment(final DataConfig dataConfig, final IndexUpdateCallback callback, final DataStoreParams paramMap,
             final Map<String, String> scriptMap, final Map<String, Object> defaultDataMap, final NotionClient client, final String pageUrl,
             final String pageTitle, final AttachmentRef ref, final UrlFilter urlFilter, final long maxFileSize, final boolean ignoreError,
-            final String scriptType) {
+            final String scriptType, final AtomicBoolean incomplete) {
         final CrawlerStatsHelper crawlerStatsHelper = ComponentUtil.getCrawlerStatsHelper();
         final String url = pageUrl + "#" + normalize(ref.blockId());
         if (urlFilter != null && !urlFilter.match(url)) {
@@ -545,9 +584,13 @@ public class NotionDataStore extends AbstractDataStore {
                 crawlerStatsHelper.discard(statsKey);
                 return;
             } catch (final Exception e) {
+                incomplete.set(true);
                 throw new DataStoreCrawlingException(url, "Failed to download attachment: " + ref.name(), null, false);
             }
             if (response.statusCode() != 200) {
+                if (response.statusCode() != 403 && response.statusCode() != 404) {
+                    incomplete.set(true);
+                }
                 throw new DataStoreCrawlingException(url,
                         "HTTP Status " + response.statusCode() + ": failed to download attachment: " + ref.name(), null, false);
             }
