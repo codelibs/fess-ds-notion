@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 public class NotionClientTest extends UnitDsTestCase {
 
@@ -156,7 +157,7 @@ public class NotionClientTest extends UnitDsTestCase {
     }
 
     @Test
-    public void test_queryDataSource_pagesPastTheResultCapByCreatedTime() {
+    public void test_queryDataSource_pagesPastTheResultCapByCreatedTime() throws Exception {
         final String path = "/v1/data_sources/DS1/query";
         server.enqueue(path, NotionApiMockServer.json(queryJson("C2", true, "ROW1@2026-01-01T00:00:00.000Z")));
         server.enqueue(path, NotionApiMockServer.json(queryJson(null, true, "ROW2@2026-01-02T00:00:00.000Z")));
@@ -170,7 +171,11 @@ public class NotionClientTest extends UnitDsTestCase {
         assertEquals("a row at the boundary is returned by both queries", List.of("ROW1", "ROW2", "ROW3"), ids);
         final List<String> bodies = server.getRequestBodies(path);
         assertEquals(3, bodies.size());
-        bodies.forEach(body -> assertTrue(body, body.contains("\"sorts\":[{\"timestamp\":\"created_time\",\"direction\":\"ascending\"}]")));
+        final ObjectMapper mapper = new ObjectMapper();
+        final JsonNode sorts = mapper.readTree("[{\"timestamp\":\"created_time\",\"direction\":\"ascending\"}]");
+        for (final String body : bodies) {
+            assertEquals(body, sorts, mapper.readTree(body).path("sorts"));
+        }
         assertTrue(bodies.get(0), !bodies.get(0).contains("filter"));
         assertTrue(bodies.get(2), bodies.get(2).contains("\"created_time\":{\"on_or_after\":\"2026-01-02T00:00:00.000Z\"}"));
         assertTrue("a new query has no cursor", !bodies.get(2).contains("start_cursor"));
