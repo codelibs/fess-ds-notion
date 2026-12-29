@@ -80,6 +80,11 @@ are not used, and there is no incremental crawl. Requests go straight to
   either. If you want an entire subtree excluded, the pattern must match every URL under it,
   not just its root.
 - A page or database row that is in Notion's trash is skipped.
+- Notion returns at most 10,000 results for one data source query. Rows are queried in `created_time`
+  order, and past that limit they are queried again from where the previous query stopped. This cannot
+  get past more than 10,000 rows created within the same minute (`created_time` is rounded to the
+  minute), for example after a bulk import: the crawl then fails, and the remaining rows of that data
+  source are not indexed.
 - A database row's properties beyond 25 `relation`/`people` references are completed via an extra
   API call per property; this only happens for a property that actually needs it. A property whose
   embedded value is exactly 25 references also triggers that call, since Notion is not documented

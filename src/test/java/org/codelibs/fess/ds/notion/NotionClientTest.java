@@ -15,6 +15,10 @@
  */
 package org.codelibs.fess.ds.notion;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import java.util.ArrayList;
 import java.util.List;
 
@@ -137,6 +141,65 @@ public class NotionClientTest extends UnitDsTestCase {
         assertEquals(2, bodies.size());
         assertTrue("first request has no start_cursor", !bodies.get(0).contains("start_cursor"));
         assertTrue("second request carries the cursor from the first response", bodies.get(1).contains("C2"));
+    }
+
+    private static String queryJson(final String nextCursor, final boolean capped, final String... rows) {
+        final List<String> results = new ArrayList<>();
+        for (final String row : rows) {
+            final String[] values = row.split("@");
+            results.add("{\"object\":\"page\",\"id\":\"" + values[0] + "\",\"created_time\":\"" + values[1] + "\"}");
+        }
+        return "{\"object\":\"list\",\"has_more\":" + (nextCursor != null) + ",\"next_cursor\":"
+                + (nextCursor != null ? "\"" + nextCursor + "\"" : "null") + ",\"results\":[" + String.join(",", results) + "]"
+                + (capped ? ",\"request_status\":{\"type\":\"incomplete\",\"incomplete_reason\":\"query_result_limit_reached\"}" : "")
+                + "}";
+    }
+
+    @Test
+    public void test_queryDataSource_pagesPastTheResultCapByCreatedTime() {
+        final String path = "/v1/data_sources/DS1/query";
+        server.enqueue(path, NotionApiMockServer.json(queryJson("C2", true, "ROW1@2026-01-01T00:00:00.000Z")));
+        server.enqueue(path, NotionApiMockServer.json(queryJson(null, true, "ROW2@2026-01-02T00:00:00.000Z")));
+        server.enqueue(path,
+                NotionApiMockServer.json(queryJson(null, false, "ROW2@2026-01-02T00:00:00.000Z", "ROW3@2026-01-03T00:00:00.000Z")));
+        final NotionClient client = server.newClient("secret_abc");
+
+        final List<String> ids = new ArrayList<>();
+        client.queryDataSource("DS1", row -> ids.add(row.path("id").asText()));
+
+        assertEquals("a row at the boundary is returned by both queries", List.of("ROW1", "ROW2", "ROW3"), ids);
+        final List<String> bodies = server.getRequestBodies(path);
+        assertEquals(3, bodies.size());
+        bodies.forEach(body -> assertTrue(body, body.contains("\"sorts\":[{\"timestamp\":\"created_time\",\"direction\":\"ascending\"}]")));
+        assertTrue(bodies.get(0), !bodies.get(0).contains("filter"));
+        assertTrue(bodies.get(2), bodies.get(2).contains("\"created_time\":{\"on_or_after\":\"2026-01-02T00:00:00.000Z\"}"));
+        assertTrue("a new query has no cursor", !bodies.get(2).contains("start_cursor"));
+    }
+
+    @Test
+    public void test_queryDataSource_capWithinOneMinute_isIncomplete() {
+        final String path = "/v1/data_sources/DS1/query";
+        server.enqueue(path, NotionApiMockServer.json(queryJson(null, true, "ROW1@2026-01-01T00:00:00.000Z")));
+        server.enqueue(path, NotionApiMockServer.json(queryJson(null, true, "ROW1@2026-01-01T00:00:00.000Z")));
+        final NotionClient client = server.newClient("secret_abc");
+
+        final List<String> ids = new ArrayList<>();
+        assertThrows(NotionDataStoreException.class, () -> client.queryDataSource("DS1", row -> ids.add(row.path("id").asText())));
+
+        assertEquals(List.of("ROW1"), ids);
+        assertEquals(2, server.getRequestCount(path));
+    }
+
+    @Test
+    public void test_queryDataSource_errorAfterTheFirstQuery_isNotSkippable() {
+        final String path = "/v1/data_sources/DS1/query";
+        server.enqueue(path, NotionApiMockServer.json(queryJson(null, true, "ROW1@2026-01-01T00:00:00.000Z")));
+        server.enqueue(path, NotionApiMockServer.error(404, "object_not_found"));
+        final NotionClient client = server.newClient("secret_abc");
+
+        final NotionApiException e = assertThrows(NotionApiException.class, () -> client.queryDataSource("DS1", row -> {}));
+
+        assertFalse(e.isSkippable());
     }
 
     @Test

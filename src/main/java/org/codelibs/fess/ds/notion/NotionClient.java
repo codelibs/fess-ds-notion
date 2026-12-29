@@ -20,9 +20,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -95,9 +97,6 @@ public class NotionClient implements Closeable {
      * parameters, not the backoff base itself.
      */
     protected static final long DEFAULT_RETRY_BASE_MILLIS = 1000L;
-
-    /** The result cap {@code POST /v1/data_sources/{id}/query} enforces per query. */
-    protected static final int MAX_QUERY_RESULTS = 10000;
 
     /** Parameter name for the Notion internal integration secret. */
     protected static final String TOKEN_PARAM = "token";
@@ -225,37 +224,55 @@ public class NotionClient implements Closeable {
      * page object to {@code consumer} as it arrives.
      *
      * <p>
-     * Warns once if the 10,000-row cap Notion enforces on a single query is reached: rows beyond
-     * that cap are not visible through this API call at all, so this crawl silently misses them
-     * regardless of how this method is written; the warning only makes that omission visible to
-     * an operator.
+     * Rows are sorted by {@code created_time}. Notion stops one query at 10,000 results and marks its
+     * responses as incomplete; the rows from the last {@code created_time} on are then queried anew.
+     * {@code created_time} is rounded to the minute, so this cannot get past more than 10,000 rows
+     * created within one minute.
      * </p>
      *
      * @param dataSourceId the data source id
-     * @param consumer called once per row (a page object), in order
+     * @param consumer called once per row (a page object)
+     * @throws NotionDataStoreException if the rows beyond the result limit cannot be reached
      */
     public void queryDataSource(final String dataSourceId, final Consumer<JsonNode> consumer) {
-        String cursor = null;
-        int total = 0;
-        boolean warned = false;
-        do {
-            final Map<String, Object> body = new LinkedHashMap<>();
-            body.put("page_size", DEFAULT_PAGE_SIZE);
-            if (cursor != null) {
-                body.put("start_cursor", cursor);
+        // a query starts with the rows of the minute at which the previous one stopped
+        final Set<String> rowIds = new HashSet<>();
+        String since = null;
+        while (true) {
+            String cursor = null;
+            String last = null;
+            boolean capped = false;
+            do {
+                final Map<String, Object> body = new LinkedHashMap<>();
+                body.put("sorts", List.of(Map.of("timestamp", "created_time", "direction", "ascending")));
+                if (since != null) {
+                    body.put("filter", Map.of("timestamp", "created_time", "created_time", Map.of("on_or_after", since)));
+                }
+                body.put("page_size", DEFAULT_PAGE_SIZE);
+                if (cursor != null) {
+                    body.put("start_cursor", cursor);
+                }
+                // an error after the first query leaves rows unread, like one on a later page
+                final JsonNode page =
+                        fetchPage(cursor != null ? cursor : since, () -> post("data_sources/" + dataSourceId + "/query", body));
+                for (final JsonNode row : page.path("results")) {
+                    last = row.path("created_time").asText(null);
+                    if (rowIds.add(row.path("id").asText())) {
+                        consumer.accept(row);
+                    }
+                }
+                capped |= "incomplete".equals(page.path("request_status").path("type").asText(null));
+                cursor = nextCursor(page);
+            } while (cursor != null);
+            if (!capped) {
+                return;
             }
-            final JsonNode page = fetchPage(cursor, () -> post("data_sources/" + dataSourceId + "/query", body));
-            for (final JsonNode row : page.path("results")) {
-                consumer.accept(row);
-                total++;
+            if (last == null || last.equals(since)) {
+                throw new NotionDataStoreException("The query of data source " + dataSourceId
+                        + " reached the result limit of Notion, and the remaining rows cannot be retrieved.");
             }
-            if (!warned && total >= MAX_QUERY_RESULTS) {
-                logger.warn("Notion data source {} query reached the {}-result cap; rows beyond that cap were not retrieved.", dataSourceId,
-                        MAX_QUERY_RESULTS);
-                warned = true;
-            }
-            cursor = nextCursor(page);
-        } while (cursor != null);
+            since = last;
+        }
     }
 
     /**
