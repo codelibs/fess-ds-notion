@@ -505,6 +505,21 @@ public class NotionDataStoreTest extends UnitDsTestCase {
     }
 
     @Test
+    public void test_dataSourceQueryCappedBeyondReach_failsTheCrawl() {
+        final DataStoreParams paramMap = newParamMap("secret_token");
+        paramMap.put("database_ids", "DB1");
+        server.enqueue("/v1/databases/DB1", NotionApiMockServer.json("{\"data_sources\":[{\"id\":\"DS1\"}]}"));
+        server.enqueue("/v1/data_sources/DS1/query", NotionApiMockServer.json("""
+                {"object":"list","has_more":false,"next_cursor":null,"results":[],
+                 "request_status":{"type":"incomplete","incomplete_reason":"query_result_limit_reached"}}
+                """));
+
+        assertCrawlIncomplete(new TestIndexUpdateCallback(), paramMap);
+
+        assertEquals("DS1", recordedFailures.get(0).url());
+    }
+
+    @Test
     public void test_unreadablePage_failsTheCrawl() {
         for (final int status : new int[] { 400, 408, 409, 429, 500, 503 }) {
             recordedFailures.clear();
